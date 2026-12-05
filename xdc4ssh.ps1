@@ -1,13 +1,18 @@
 <#
     xdc4ssh.ps1
     Installs and configures OpenSSH Server on Windows Server 2016 / 2019 /
-    2022 / 2025, then asks for one or more SSH public keys and installs them.
+    2022 / 2025, installs the keys in $DefaultKeys, then asks for more.
 
     Run as Administrator, either:
       [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://raw.githubusercontent.com/smdmn/xdc4ssh/main/xdc4ssh.ps1 | iex
     or, after downloading:
       powershell -ExecutionPolicy Bypass -File .\xdc4ssh.ps1
 #>
+
+# Public keys always installed, before any you paste at the prompt
+$DefaultKeys = @(
+    'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBzvA9wH7lQMUSmEhuiDCrFcRsvAAq1Bk4EJURCEweig'
+)
 
 function Install-OpenSSHServer {
 
@@ -148,33 +153,51 @@ function Install-OpenSSHServer {
         $keyFile = "$env:ProgramData\ssh\administrators_authorized_keys"
     }
 
-    $existing = @()
-    if (Test-Path $keyFile) { $existing = @(Get-Content $keyFile | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+    # A list, so the $addKey script block below can add to it
+    $existing = New-Object 'System.Collections.Generic.List[string]'
+    if (Test-Path $keyFile) { Get-Content $keyFile | ForEach-Object { $_.Trim() } | Where-Object { $_ } | ForEach-Object { $existing.Add($_) } }
 
-    $added = 0
-    while ($true) {
-        Write-Host ""
-        $key = (Read-Host "Paste your SSH public key (ssh-ed25519 / ssh-rsa / ecdsa-...), or press Enter to finish").Trim()
-        if (-not $key) { break }
-        if ($key -notmatch '^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp\d+|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) [A-Za-z0-9+/=]+') {
-            Write-Host "      That doesn't look like a public key (it should be the .pub file contents). Try again." -ForegroundColor Yellow
-            continue
-        }
-        if ($existing -ccontains $key) {
-            Write-Host "      Key already present, skipped." -ForegroundColor Yellow
-            continue
-        }
-        # authorized_keys must be UTF-8 without BOM
-        # (start on a new line if the existing file doesn't end with one)
+    # authorized_keys must be UTF-8 without BOM
+    $addKey = {
+        param($key)
+        if ($existing -ccontains $key) { return $false }
+        # start on a new line if the existing file doesn't end with one
         $prefix = ''
         if ((Test-Path $keyFile) -and (Get-Item $keyFile).Length -gt 0) {
             $raw = [IO.File]::ReadAllText($keyFile)
             if (-not $raw.EndsWith("`n")) { $prefix = "`r`n" }
         }
         [IO.File]::AppendAllText($keyFile, "$prefix$key`r`n", (New-Object Text.UTF8Encoding($false)))
-        $existing += $key
-        $added++
-        Write-Host "      Key added." -ForegroundColor Green
+        $existing.Add($key)
+        return $true
+    }
+
+    $added = 0
+    foreach ($key in $DefaultKeys) {
+        $b64   = $key.Split(' ')[1]
+        $label = "$($key.Split(' ')[0]) ...$($b64.Substring($b64.Length - 8))"
+        if (& $addKey $key) {
+            $added++
+            Write-Host "      Default key added: $label" -ForegroundColor Green
+        } else {
+            Write-Host "      Default key already present: $label"
+        }
+    }
+
+    while ($true) {
+        Write-Host ""
+        $key = (Read-Host "Paste another SSH public key (ssh-ed25519 / ssh-rsa / ecdsa-...), or press Enter to finish").Trim()
+        if (-not $key) { break }
+        if ($key -notmatch '^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp\d+|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) [A-Za-z0-9+/=]+') {
+            Write-Host "      That doesn't look like a public key (it should be the .pub file contents). Try again." -ForegroundColor Yellow
+            continue
+        }
+        if (& $addKey $key) {
+            $added++
+            Write-Host "      Key added." -ForegroundColor Green
+        } else {
+            Write-Host "      Key already present, skipped." -ForegroundColor Yellow
+        }
     }
 
     if (Test-Path $keyFile) {
