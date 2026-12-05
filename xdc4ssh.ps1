@@ -103,16 +103,24 @@ function Install-OpenSSHServer {
 
     # --- 3. Firewall ---------------------------------------------------------
     Write-Host "`n[3/5] Checking firewall rule for TCP 22..." -ForegroundColor Cyan
+    # The rule the OpenSSH install creates can be limited to the Private profile, which
+    # blocks SSH on domain-joined servers. Domain controllers also often sit on Public,
+    # because network detection runs before AD DS is up. So cover Domain and Private
+    # plus whatever profile the server's networks are on right now.
+    $profiles = @('Domain', 'Private') + @(Get-ActiveFirewallProfiles) | Select-Object -Unique
     $rule = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
     if ($rule) {
-        # The rule the OpenSSH install creates can be limited to the Private profile,
-        # which blocks SSH on domain-joined servers (network category DomainAuthenticated).
-        Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True -Profile Domain,Private
-        Write-Host "      Rule exists; enabled for Domain and Private profiles."
+        Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True -Profile $profiles
+        Write-Host "      Rule exists; enabled for: $($profiles -join ', ')."
     } else {
         New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' `
-            -Enabled True -Profile Domain,Private -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
-        Write-Host "      Rule created for Domain and Private profiles."
+            -Enabled True -Profile $profiles -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
+        Write-Host "      Rule created for: $($profiles -join ', ')."
+    }
+    if ($profiles -contains 'Public') {
+        Write-Host "      WARNING: a network is on the Public profile, so SSH is now open on Public too." -ForegroundColor Yellow
+        Write-Host "      On a domain-joined server this usually means network detection ran before the domain" -ForegroundColor Yellow
+        Write-Host "      was reachable. Fix it with: Restart-Service NlaSvc -Force" -ForegroundColor Yellow
     }
 
     # --- 4. Default shell = PowerShell ---------------------------------------
@@ -181,18 +189,63 @@ function Install-OpenSSHServer {
     Restart-Service sshd
 
     # --- Summary -------------------------------------------------------------
-    $ip = (Get-NetIPAddress -AddressFamily IPv4 |
-        Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
-        Select-Object -First 1).IPAddress
+    # IP of the interface that holds the default route; else the first usable IPv4
+    $ip = $null
+    $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
+        Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1
+    if ($route) {
+        $ip = (Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $route.InterfaceIndex -ErrorAction SilentlyContinue |
+            Where-Object { $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1).IPAddress
+    }
+    if (-not $ip) {
+        $ip = (Get-NetIPAddress -AddressFamily IPv4 |
+            Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
+            Select-Object -First 1).IPAddress
+    }
     $listening = Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue
+
+    # Is the rule effective on every profile the server is on, and does nothing block 22?
+    $active      = @(Get-ActiveFirewallProfiles)
+    $ruleNow     = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
+    $ruleProfile = if ($ruleNow) { "$($ruleNow.Profile)" } else { '' }
+    $uncovered   = @($active | Where-Object { $ruleProfile -ne 'Any' -and $ruleProfile -notmatch $_ })
+    $blockRules  = @(Get-NetFirewallRule -Direction Inbound -Action Block -Enabled True -ErrorAction SilentlyContinue |
+        Where-Object {
+            $pf = $_ | Get-NetFirewallPortFilter
+            $pf.Protocol -in 'TCP', 'Any' -and ($pf.LocalPort -contains '22' -or $pf.LocalPort -contains 'Any')
+        })
+
+    $loginUser = if ($user) { $user } else { $env:USERNAME }
 
     Write-Host "`n================ Done ================" -ForegroundColor Green
     Write-Host "sshd service : $((Get-Service sshd).Status)"
     Write-Host "Port 22      : $(if ($listening) { 'listening' } else { 'NOT listening' })"
+    Write-Host "Network      : $((Get-NetConnectionProfile | ForEach-Object { "$($_.InterfaceAlias)=$($_.NetworkCategory)" }) -join ', ')"
+    Write-Host "Rule profile : $ruleProfile"
     Write-Host "Keys added   : $added  ->  $keyFile"
-    $loginUser = if ($user) { $user } else { $env:USERNAME }
     Write-Host "Connect with : ssh $loginUser@$ip"
+    $ok = $listening -and $ruleNow -and -not $uncovered -and -not $blockRules
+    if ($ok) {
+        Write-Host "Reachable    : yes (as far as this server's firewall is concerned)" -ForegroundColor Green
+    } else {
+        Write-Host "Reachable    : NO" -ForegroundColor Red
+        if (-not $listening) { Write-Host "  - sshd is not listening on port 22" -ForegroundColor Red }
+        if (-not $ruleNow)   { Write-Host "  - firewall rule OpenSSH-Server-In-TCP is missing" -ForegroundColor Red }
+        if ($uncovered)      { Write-Host "  - the rule doesn't cover active profile(s): $($uncovered -join ', ')" -ForegroundColor Red }
+        foreach ($b in $blockRules) { Write-Host "  - block rule on port 22: $($b.DisplayName) [$($b.Profile)]" -ForegroundColor Red }
+    }
     Write-Host "======================================`n" -ForegroundColor Green
+}
+
+function Get-ActiveFirewallProfiles {
+    # Firewall profile names (Domain / Private / Public) for the connected networks
+    Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object {
+        switch ("$($_.NetworkCategory)") {
+            'DomainAuthenticated' { 'Domain' }
+            'Private'             { 'Private' }
+            'Public'              { 'Public' }
+        }
+    } | Select-Object -Unique
 }
 
 Install-OpenSSHServer
