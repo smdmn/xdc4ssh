@@ -105,12 +105,14 @@ function Install-OpenSSHServer {
     Write-Host "`n[3/5] Checking firewall rule for TCP 22..." -ForegroundColor Cyan
     $rule = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
     if ($rule) {
-        Enable-NetFirewallRule -Name 'OpenSSH-Server-In-TCP'
-        Write-Host "      Rule exists and is enabled."
+        # The rule the OpenSSH install creates can be limited to the Private profile,
+        # which blocks SSH on domain-joined servers (network category DomainAuthenticated).
+        Set-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -Enabled True -Profile Domain,Private
+        Write-Host "      Rule exists; enabled for Domain and Private profiles."
     } else {
         New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' `
-            -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
-        Write-Host "      Rule created."
+            -Enabled True -Profile Domain,Private -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
+        Write-Host "      Rule created for Domain and Private profiles."
     }
 
     # --- 4. Default shell = PowerShell ---------------------------------------
